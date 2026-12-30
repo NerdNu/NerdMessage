@@ -134,17 +134,7 @@ public class NerdMessage extends JavaPlugin {
         RedisListener listener = new RedisListener(this);
         redisListener = listener;
         jedisPool = pool;
-        getServer().getScheduler().runTaskAsynchronously(this, () -> {
-            try (Jedis jedis = pool.getResource()) {
-                if (pool == jedisPool) {
-                    jedis.psubscribe(listener, "nerdmessage.*");
-                }
-            } catch (RuntimeException ex) {
-                if (pool == jedisPool) {
-                    getLogger().severe("Redis subscription failed. Check connectivity, authentication and TLS settings.");
-                }
-            }
-        });
+        getServer().getScheduler().runTaskAsynchronously(this, () -> listener.listen(pool));
     }
 
 

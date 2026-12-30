@@ -1,15 +1,18 @@
 package nu.nerd.nerdmessage;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.hamcrest.CoreMatchers.containsString;
+import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeNotNull;
 
 import java.nio.file.Path;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.logging.Logger;
 
 import org.bukkit.configuration.MemoryConfiguration;
 import org.junit.Before;
@@ -17,7 +20,9 @@ import org.junit.Test;
 
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.args.ClientType;
 import redis.clients.jedis.exceptions.JedisException;
+import redis.clients.jedis.params.ClientKillParams;
 
 // Run with tests/test-redis.sh. Never use an operator's Redis server or credentials.
 public class RedisIntegrationTest {
@@ -94,41 +99,76 @@ public class RedisIntegrationTest {
         assertThrows(JedisException.class, this::ping);
     }
 
+    private FutureTask<Void> start(RedisListener listener, JedisPool pool) {
+        FutureTask<Void> subscription = new FutureTask<>(() -> listener.listen(pool), null);
+        Thread thread = new Thread(subscription);
+        thread.setDaemon(true);
+        thread.start();
+        return subscription;
+    }
+
     @Test
-    public void secureSubscriberReceivesMessagesAndStopsOnReload() throws Exception {
+    public void secureSubscriberRecoversAfterDisconnectAndStopsOnReload() throws Exception {
         secure();
-        CountDownLatch ready = new CountDownLatch(1);
-        CompletableFuture<String> received = new CompletableFuture<>();
-        RedisListener listener = new RedisListener(null) {
+        config.set("redis.max_connections", 2);
+        BlockingQueue<String> messages = new LinkedBlockingQueue<>();
+        Logger logger = Logger.getAnonymousLogger();
+        logger.setFilter(record -> messages.add(record.getMessage()));
+        RedisListener listener = new RedisListener(null, logger) {
             @Override
             public void onPSubscribe(String pattern, int count) {
                 super.onPSubscribe(pattern, count);
-                ready.countDown();
+                messages.add("ready");
             }
 
             @Override
             public void onPMessage(String pattern, String channel, String message) {
-                received.complete(channel + ":" + message);
+                messages.add(channel + ":" + message);
             }
         };
         try (JedisPool pool = create(); Jedis publisher = pool.getResource()) {
-            FutureTask<Void> subscription = new FutureTask<>(() -> {
-                try (Jedis subscriber = pool.getResource()) {
-                    subscriber.psubscribe(listener, "nerdmessage.*");
-                }
-                return null;
-            });
-            Thread thread = new Thread(subscription);
-            thread.setDaemon(true);
-            thread.start();
+            FutureTask<Void> subscription = start(listener, pool);
             try {
-                assertTrue(ready.await(5, SECONDS));
-                publisher.publish("nerdmessage.mail.new", "test");
-                assertEquals("nerdmessage.mail.new:test", received.get(5, SECONDS));
+                assertEquals("ready", messages.poll(5, SECONDS));
+                assertEquals(1, publisher.publish("nerdmessage.mail.new", "before"));
+                assertEquals("nerdmessage.mail.new:before", messages.poll(5, SECONDS));
+
+                // A second disconnect checks that recovery reset the retry delay.
+                for (String payload : new String[] {"first", "second"}) {
+                    ClientKillParams subscriber = new ClientKillParams().user("mail").type(ClientType.PUBSUB);
+                    assertEquals(1, publisher.clientKill(subscriber));
+                    assertThat(messages.poll(5, SECONDS), containsString("Retrying in 1s"));
+                    assertEquals("Redis subscription restored.", messages.poll(5, SECONDS));
+                    assertEquals("ready", messages.poll(5, SECONDS));
+                    assertEquals(1, publisher.publish("nerdmessage.mail.new", payload));
+                    assertEquals("nerdmessage.mail.new:" + payload, messages.poll(5, SECONDS));
+                }
             } finally {
                 listener.stop();
                 subscription.get(5, SECONDS);
             }
+            assertEquals(0, publisher.publish("nerdmessage.mail.new", "stopped"));
+        }
+    }
+
+    @Test
+    public void stopCancelsPendingRetryAfterFailedStartup() throws Exception {
+        secure();
+        config.set("redis.password", "wrong");
+        BlockingQueue<String> warnings = new LinkedBlockingQueue<>();
+        Logger logger = Logger.getAnonymousLogger();
+        logger.setFilter(record -> warnings.add(record.getMessage()));
+        RedisListener listener = new RedisListener(null, logger);
+        try (JedisPool pool = create()) {
+            FutureTask<Void> subscription = start(listener, pool);
+            try {
+                assertThat(warnings.poll(5, SECONDS), containsString("Retrying in 1s"));
+                assertThat(warnings.poll(5, SECONDS), containsString("Retrying in 2s"));
+            } finally {
+                listener.stop();
+                subscription.get(1, SECONDS);
+            }
+            assertTrue(warnings.isEmpty());
         }
     }
 }

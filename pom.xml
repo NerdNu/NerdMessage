@@ -105,6 +105,7 @@
                             <artifactSet>
                                 <includes>
                                     <include>redis.clients</include>
+                                    <include>redis.clients.authentication:redis-authx-core</include>
                                     <include>org.json</include>
                                     <include>com.google.code.gson</include>
                                     <include>org.apache.commons</include>

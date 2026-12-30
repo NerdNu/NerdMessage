@@ -38,6 +38,12 @@ authentication fails, NerdMessage never retries in plaintext or anonymously.
 Run `/nerdmessagereload` after changing Redis settings or replacing the CA
 file. Check the server log and test a cross-server message after reloading.
 
+If the initial subscription fails or Redis disconnects, NerdMessage retries
+with the same settings after 1, 2, 4, 8, 16, then 32 seconds, and every
+60 seconds thereafter. A confirmed subscription resets the delay and logs
+recovery. Messages sent while disconnected are not replayed. Reloading or
+disabling the plugin stops the previous listener and cancels pending retries.
+
 Tests
 -----
 
