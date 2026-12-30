@@ -1,5 +1,7 @@
 package nu.nerd.nerdmessage;
 
+import java.io.IOException;
+import java.security.GeneralSecurityException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -28,7 +30,6 @@ import nu.nerd.nerdmessage.commands.OtherCommands;
 import nu.nerd.nerdmessage.mail.MailHandler;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
-import redis.clients.jedis.JedisPoolConfig;
 
 
 public class NerdMessage extends JavaPlugin {
@@ -39,7 +40,8 @@ public class NerdMessage extends JavaPlugin {
     private final HashMap<String, Integer> muteCounts = new HashMap<String, Integer>();
     private Integer alertThreshold;
     private String serverName;
-    private JedisPool jedisPool;
+    private volatile JedisPool jedisPool;
+    private RedisListener redisListener;
     private MySQLHandler mySQLHandler;
     private MailHandler mailHandler;
     private AlertHandler alertHandler;
@@ -60,9 +62,7 @@ public class NerdMessage extends JavaPlugin {
 
     @Override
     public void onDisable() {
-    	if (jedisPool != null) {
-    		jedisPool.destroy(); //clean up the pool of Redis connections
-    	}
+        closeRedisConnection();
         if (mySQLHandler != null && getConfig().getBoolean("mysql.enabled")) {
             mailHandler.clearOldMessages(); //clean up old read messages
             mySQLHandler.close(); //shut down the pool of MySQL connections
@@ -100,14 +100,11 @@ public class NerdMessage extends JavaPlugin {
      * Reload the configuration file and redis
      */
     public void reload() {
-    	if (jedisPool != null) {
-    		jedisPool.destroy();
-    		jedisPool = null;
-    	}
-    	this.reloadConfig();
+        closeRedisConnection();
+        this.reloadConfig();
         this.alertThreshold = this.getConfig().getInt("alert_threshold", 3);
         this.serverName = this.getConfig().getString("server_name", null);
-    	establishRedisConnection();
+        establishRedisConnection();
         alertHandler.stop();
         alertHandler.start();
     }
@@ -118,39 +115,52 @@ public class NerdMessage extends JavaPlugin {
      * Redis is used for cross-server chat.
      */
     private void establishRedisConnection() {
-
-        Boolean enabled = getConfig().getBoolean("redis.enabled", false);
-        String server = getConfig().getString("redis.server", "localhost");
-        String password = getConfig().getString("redis.password", null);
-        Integer port = getConfig().getInt("redis.port", 6379);
-        Integer timeout = getConfig().getInt("redis.timeout", 30);
-        Integer connections = getConfig().getInt("redis.max_connections", 4);
-
-        JedisPoolConfig poolconfig = new JedisPoolConfig();
-        if (connections < 2) connections = 2; // redis requires at least two connections for pubsub
-        poolconfig.setMaxTotal(connections);
-
-        if (enabled && server != null && password != null && !password.equals("")) {
-            jedisPool = new JedisPool(poolconfig, server, port, timeout, password);
-        } else if (enabled && server != null) {
-            jedisPool = new JedisPool(poolconfig, server, port, timeout);
-        } else {
+        if (!getConfig().getBoolean("redis.enabled", false)) {
             getLogger().log(Level.WARNING, "Redis is not configured. Global broadcasts will not be available.");
             return;
         }
 
-        getServer().getScheduler().runTaskAsynchronously(this, new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    Jedis jedis = getJedisResource();
-                    jedis.psubscribe(new RedisListener(NerdMessage.this), "nerdmessage.*");
-                } catch (Exception ex) {
-                    getLogger().log(Level.SEVERE, ex.getMessage());
+        final JedisPool pool;
+        try {
+            pool = RedisPoolFactory.create(getConfig(), getDataFolder().toPath());
+        } catch (IOException | GeneralSecurityException ex) {
+            getLogger().severe("Redis disabled. Check redis.tls.ca_certificate and its permissions.");
+            return;
+        } catch (RuntimeException ex) {
+            getLogger().severe("Redis disabled. Check the Redis host, credentials, timeout and TLS settings.");
+            return;
+        }
+
+        RedisListener listener = new RedisListener(this);
+        redisListener = listener;
+        jedisPool = pool;
+        getServer().getScheduler().runTaskAsynchronously(this, () -> {
+            try (Jedis jedis = pool.getResource()) {
+                if (pool == jedisPool) {
+                    jedis.psubscribe(listener, "nerdmessage.*");
+                }
+            } catch (RuntimeException ex) {
+                if (pool == jedisPool) {
+                    getLogger().severe("Redis subscription failed. Check connectivity, authentication and TLS settings.");
                 }
             }
         });
+    }
 
+
+    private void closeRedisConnection() {
+        JedisPool pool = jedisPool;
+        jedisPool = null;
+        if (pool != null) {
+            try {
+                redisListener.stop();
+            } catch (RuntimeException ex) {
+                getLogger().warning("Could not unsubscribe the previous Redis listener.");
+            } finally {
+                redisListener = null;
+                pool.close();
+            }
+        }
     }
 
 
@@ -158,7 +168,6 @@ public class NerdMessage extends JavaPlugin {
      * Publish a message to a Redis channel.
      * @param channel This will be concatenated with a "nerdmessage." namespace. e.g. nerdmessage.[channel]
      * @param message The message to send to the Redis channel
-     * @throws Exception
      */
     public void redisPublish(final String channel, final String message) {
         redisPublish(null, channel, message);
@@ -172,43 +181,22 @@ public class NerdMessage extends JavaPlugin {
      * @param message The message to send to the Redis channel
      */
     public void redisPublish(final CommandSender sender, final String channel, final String message) {
-        Bukkit.getScheduler().runTaskAsynchronously(this, new Runnable() {
-            @Override
-            public void run()  {
-                Jedis jedis = null;
-                try {
-                    jedis = getJedisResource();
+        JedisPool pool = jedisPool;
+        if (pool == null) return;
+        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+            try (Jedis jedis = pool.getResource()) {
+                if (pool == jedisPool) {
                     jedis.publish("nerdmessage." + channel, message);
-                } catch (Exception ex) {
-                    final String error = ex.getMessage();
-                    getLogger().log(Level.SEVERE, error);
-                    if (sender != null) {
-                        Bukkit.getScheduler().runTask(NerdMessage.this, new Runnable() {
-                            @Override
-                            public void run() {
-                                sender.sendMessage(ChatColor.RED + "NerdMessage Error: " + error);
-                            }
-                        });
-                    }
-                } finally {
-                    if (jedis != null) jedis.close(); //return the resource to the pool
+                }
+            } catch (RuntimeException ex) {
+                if (pool != jedisPool) return;
+                getLogger().severe("Redis publish failed. Check connectivity, authentication and TLS settings.");
+                if (sender != null) {
+                    Bukkit.getScheduler().runTask(this, () ->
+                        sender.sendMessage(ChatColor.RED + "NerdMessage Error: Could not deliver the Redis message."));
                 }
             }
         });
-    }
-
-
-    /**
-     * Check out a Jedis resource from the pool.
-     * Don't forget to return it to the pool after...
-     * @throws Exception
-     */
-    Jedis getJedisResource() throws Exception {
-        if (jedisPool != null) {
-            return jedisPool.getResource();
-        } else {
-            throw new Exception("NerdMessage cannot connect to Redis.");
-        }
     }
 
 

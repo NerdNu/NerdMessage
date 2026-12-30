@@ -10,7 +10,9 @@ import java.util.UUID;
 public class RedisListener extends JedisPubSub {
 
 
-    private NerdMessage plugin;
+    private final NerdMessage plugin;
+    private volatile boolean stopped;
+    private boolean subscribed;
 
 
     public RedisListener(NerdMessage plugin) {
@@ -18,8 +20,28 @@ public class RedisListener extends JedisPubSub {
     }
 
 
+    synchronized void stop() {
+        stopped = true;
+        if (subscribed) {
+            punsubscribe();
+        }
+    }
+
+
+    @Override
+    public synchronized void onPSubscribe(String pattern, int subscribedChannels) {
+        // A reload can arrive while the subscription is still connecting.
+        if (stopped) {
+            punsubscribe();
+        } else {
+            subscribed = true;
+        }
+    }
+
+
     @Override
     public void onPMessage(final String pattern, final String channel, final String message) {
+        if (stopped) return;
         if (channel.equalsIgnoreCase("nerdmessage.mbg")) {
             for(Player player : plugin.getPlayersWithPerm("nerdmessage.mb")) {
                 player.sendMessage(message);

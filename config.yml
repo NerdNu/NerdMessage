@@ -9,10 +9,18 @@ mail_cleanup_days: 180
 redis:
   enabled: false
   server: localhost
+  # Leave username unset for password-only or unauthenticated Redis.
+  username: null
   password: null
   timeout: 3000
   port: 6379
   max_connections: 4
+  tls:
+    # Optional Transport Layer Security. Always verify the server when enabled.
+    enabled: false
+    # Public certificate authority file relative to plugins/NerdMessage.
+    # Leave unset to use Java's default trusted certificates.
+    ca_certificate: null
 
 mysql:
   enabled: false
