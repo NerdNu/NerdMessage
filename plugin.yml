@@ -1,8 +1,9 @@
 name: NerdMessage
 version: ${project.version}
+api-version: '1.20'
 description: ${project.description}
 website: ${project.url}
-author: [Deaygo, Jarkko, PPGOME, pez252]
+author: [Deaygo, Jarkko, PPGOME, pez252, nelsnelson]
 main: nu.nerd.nerdmessage.NerdMessage
 
 permissions:
